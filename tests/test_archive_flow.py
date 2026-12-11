@@ -100,9 +100,29 @@ class ArchiveFlow(unittest.TestCase):
     # ---------------- 2. 重复归档 ----------------
     def test_02_duplicate_reports_exists(self):
         au.archive_item(IID, self.root, session=None, move_source=str(self.src))
-        res = au.archive_item(IID, self.root, session=None, move_source=str(self.src))
+        # merge=False 保留旧语义（不合并、不动源），供调用方显式关闭
+        res = au.archive_item(IID, self.root, session=None,
+                              move_source=str(self.src), merge=False)
         self.assertEqual(res["status"], "exists", res)
         self.assertEqual(self.legacy_dirs(), [])
+
+    # ---------------- 2b. 重复归档默认合并（R26） ----------------
+    def test_02b_duplicate_merges_by_default(self):
+        au.archive_item(IID, self.root, session=None, move_source=str(self.src))
+
+        # 二次下载：一个同名同内容、一个同名更新（体积/时间均胜）
+        src2 = self.tmp / "二次下载"
+        src2.mkdir()
+        (src2 / "body.zip").write_bytes(b"NEW")
+        (src2 / "extra.zip").write_bytes(b"EXTRA")
+
+        res = au.archive_item(IID, self.root, session=None, move_source=str(src2))
+        self.assertEqual(res["status"], "merged", res)
+        m = res["merge"]
+        self.assertEqual(m["identical"], 1, m)   # body.zip 同内容 → 判冗余
+        self.assertEqual(m["moved"], 1, m)       # extra.zip 库内没有 → 移入
+        self.assertIn("extra.zip", self.roots())
+        self.assertEqual(self.legacy_dirs(), [], "合并路径不应产生 旧版本_ 目录")
 
     # ---------------- 3. 同 ID 错位 ----------------
     def test_03_misplaced_reports_mismatch(self):

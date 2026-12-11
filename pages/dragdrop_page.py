@@ -4,7 +4,7 @@ import json
 import datetime
 from pathlib import Path
 from PySide6.QtWidgets import (QFrame, QListWidget, QListWidgetItem, QLabel, QPushButton,
-    QHBoxLayout, QProgressBar, QVBoxLayout, QGraphicsOpacityEffect)
+    QCheckBox, QHBoxLayout, QProgressBar, QVBoxLayout, QGraphicsOpacityEffect)
 from PySide6.QtCore import Qt, Signal, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QColor
 from pages.base import BasePage
@@ -112,14 +112,16 @@ class DragWorker(BoothTask):
     item_done = Signal(dict)
     finished = Signal()
 
-    def __init__(self, jobs, root, cookie=""):
+    def __init__(self, jobs, root, cookie="", merge=True):
         super().__init__(cookie)
         self.jobs = jobs
         self.root = root
+        self.merge = merge
 
     def work(self, s):
         for path, iid in self.jobs:
-            r = archive_item(iid, self.root, s, move_source=path, force=False)
+            r = archive_item(iid, self.root, s, move_source=path,
+                             force=False, merge=self.merge)
             r["path"] = path
             self.item_done.emit(r)
         self.finished.emit()
@@ -171,6 +173,18 @@ class DragDropPage(BasePage):
 
         self.bar = QProgressBar()
         self.root.addWidget(self.bar)
+
+        # R26：目标已存在时的处置策略。默认为「智能合并」—— 批量下载同商品时，
+        # 库内与下载目录各留一份同名包，原实现只报「已存在」并把源目录原样留下，
+        # 主上只能手工逐个比对删除（2026-12-12 投诉）。
+        self.chk_merge = QCheckBox(
+            "已存在则智能合并（按体积 / 版本号 / 日期逐项比对，重复项清空源目录）")
+        self.chk_merge.setChecked(True)
+        self.chk_merge.setToolTip(
+            "勾选：同名文件先比内容指纹；不同则比版本号，再比修改时间，最后比体积。\n"
+            "胜者留在库内，败者连同重复项一起送回收站；判不出的一律保留库内那份。\n"
+            "取消勾选：仅提示「已存在」，源目录不动（旧行为）。")
+        self.root.addWidget(self.chk_merge)
 
         row = QHBoxLayout()
         self.btn_run = QPushButton("开始归档")
@@ -282,7 +296,8 @@ class DragDropPage(BasePage):
         self.bar.setValue(0)
         self.btn_run.setEnabled(False)
         self.worker = DragWorker(
-            self._batch, cfg["booth_root"], cfg["cookie"])
+            self._batch, cfg["booth_root"], cfg["cookie"],
+            merge=self.chk_merge.isChecked())
         self.worker.item_done.connect(self.on_done)
         self.worker.finished.connect(self.on_finished)
         self.worker.start()
@@ -301,6 +316,24 @@ class DragDropPage(BasePage):
         self._remove_pending(p)
         if status == "ok":
             self._push_done(iid, name, r.get("cat", ""), "✓")
+        elif status == "merged":
+            m = r.get("merge") or {}
+            bits = []
+            if m.get("moved"):
+                bits.append(f"{m['moved']}新增")
+            if m.get("updated"):
+                bits.append(f"{m['updated']}更新")
+            if m.get("identical"):
+                bits.append(f"{m['identical']}重复")
+            if m.get("kept"):
+                bits.append(f"{m['kept']}库内更优")
+            if m.get("errors"):
+                bits.append(f"{len(m['errors'])}失败")
+            mark = "⇄合并" + ("·" + "/".join(bits) if bits else "")
+            if r.get("src_purged"):
+                mark += "·源已清"
+            self._push_done(iid, name, r.get("cat", ""), mark)
+            self.main.set_status(f"{iid} · {name}  {r.get('msg','')}")
         elif status == "mismatch":
             wrong = r.get("wrong_cat", "")
             dest_cat = r.get("dest_cat", "")

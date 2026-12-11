@@ -4,6 +4,7 @@ import datetime
 import shutil
 from pathlib import Path
 import booth_core as bc
+import merge_util as mu
 import diag
 
 # R12：迁移后空目录走回收站（避免永久删，可找回）
@@ -227,8 +228,14 @@ def _describe_restore(restored: int, failed: list, old_dir: Path) -> str:
     return f"仅还原 {restored} 项，{len(failed)} 项仍在 {old_dir.name}/（{shown}）"
 
 
-def archive_item(iid: str, root, session, move_source: str = None, force: bool = False) -> dict:
+def archive_item(iid: str, root, session, move_source: str = None,
+                 force: bool = False, merge: bool = True) -> dict:
     """归档一件 Booth 商品 —— 对外的稳定契约入口。
+
+    `merge=True`（默认）：目标目录已存在时，不再原地跳过，而是把源文件按
+    「体积 / 版本号 / 修改时间」逐项比较后覆盖合并（merge_util），并把源目录
+    里判定为冗余的整批送回收站。主上 2026-12-12 钦定：批量下载同商品后，
+    库内与下载目录各留一份同名包，手工逐个删太费事。
 
     **契约（R24 起）**：本函数**永不抛异常**。无论内部发生什么，都返回含 `status`
     字段的 dict（失败时 `status == "err"`）。调用方**无需**自行包 try；包了亦无害。
@@ -244,7 +251,7 @@ def archive_item(iid: str, root, session, move_source: str = None, force: bool =
     兜底。兜底必须留痕（diag.error），否则等于用「静默返回 err」换掉「崩溃」。
     """
     try:
-        return _archive_item(iid, root, session, move_source, force)
+        return _archive_item(iid, root, session, move_source, force, merge)
     except Exception as e:
         diag.error(f"归档异常：{type(e).__name__}: {e}",
                    scope="archive_item", iid=iid)
@@ -252,12 +259,14 @@ def archive_item(iid: str, root, session, move_source: str = None, force: bool =
                 "id": iid}
 
 
-def _archive_item(iid: str, root, session, move_source: str = None, force: bool = False) -> dict:
+def _archive_item(iid: str, root, session, move_source: str = None,
+                  force: bool = False, merge: bool = True) -> dict:
     """把一件 Booth 商品归档到 root/类目/ID_标题/。
 
     返回状态：
       - "ok": 归档成功
-      - "exists": 目标目录已存在，未强制覆盖
+      - "merged": 目标已存在，已按体积/版本号/修改时间覆盖合并（merge=True）
+      - "exists": 目标已存在，未强制覆盖（merge=False 或源即目标）
       - "mismatch": 同 ID 在其他类目下找到（错位），dest 是官方类目
       - "delisted": 确为已下架（连通性探针通过 + 404），归入 root/已下架商品
       - "err": 失败
@@ -309,6 +318,60 @@ def _archive_item(iid: str, root, session, move_source: str = None, force: bool 
     cat = bc.classify(it.get("category_name"), it.get("category_parent_name")) or "未分类"
     dest = Path(root) / cat / f"{iid}_{bc.sanitize(name)}"
     if dest.exists() and not force:
+        # R26 覆盖合并：目标已存在时不再「原地跳过」。批量下载同商品时，
+        # 库内与 G:\BaiduNetdiskDownload 会各留一份同名包 —— 原实现只返回
+        # exists，源目录原封不动，主上只能手工逐个比对删除（2026-12-12 投诉）。
+        # 这里改为交给 merge_util 逐项判定（体积 / 版本号 / 修改时间），
+        # 源目录判定为冗余的条目整批送回收站。
+        if merge and move_source and Path(move_source).exists():
+            src = Path(move_source)
+            try:
+                same_path = src.resolve() == dest.resolve()
+            except OSError:
+                same_path = False
+            if not same_path:
+                m = mu.merge_path(dest, src)
+                if m.get("status") == "ok":
+                    purged = False
+                    # 残留只剩判定为冗余/跳过的条目 → 整批送回收站；
+                    # 有任何单件失败则保留源目录（安全优先于整洁）。
+                    if m.get("leftover") and not m.get("errors"):
+                        _remove_to_trash(src)
+                        purged = not src.exists()
+                    elif m.get("leftover") == 0 and src.is_dir():
+                        # 已全部搬空 → 空壳目录一并清掉
+                        _remove_to_trash(src)
+                        purged = not src.exists()
+                    # 合并后补三件套（库内可能本就缺封面）
+                    cover = dest / "cover.jpg"
+                    imgs = it.get("images") or []
+                    cover_ok = cover.exists()
+                    if imgs and not cover_ok:
+                        try:
+                            bc.download_cover(imgs[0]["original"], str(dest), session)
+                            cover_ok = cover.exists()
+                        except Exception:
+                            cover_ok = False
+                    icon_ok = False
+                    if cover.exists():
+                        try:
+                            bc.make_folder_icon(cover, dest)
+                            icon_ok = True
+                        except Exception:
+                            icon_ok = False
+                    return {
+                        "status": "merged", "msg": mu.summarize(m),
+                        "name": name, "cat": cat, "id": iid, "dest": str(dest),
+                        "dest_cat": cat,
+                        "merge": m, "src_purged": purged,
+                        "cover_ok": cover_ok, "icon_ok": icon_ok,
+                    }
+                if m.get("status") == "err":
+                    return {"status": "err",
+                            "msg": f"合并失败：{m.get('msg','')}",
+                            "name": name, "cat": cat, "id": iid,
+                            "dest": str(dest)}
+                # skip（源即目标 / 目标不存在）→ 退回 exists 语义
         return {
             "status": "exists", "msg": "已存在",
             "name": name, "cat": cat, "id": iid, "dest": str(dest),
